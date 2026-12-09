@@ -1,123 +1,167 @@
-# NudeNet: NSFW Object Detection for TFJS and NodeJS
+# Free Self-Hosted Image Moderation API (Google Play Policy Gate)
 
-## Notes
+A **100% free, open-source, self-hosted** image content moderation API built with **Node.js**, **Express**, **Sharp**, and **ONNX Runtime Web (WASM)** (`@huggingface/transformers`).
 
-- Models included in `/models/` were converted to **TFJS Graph model** format from the original repository  
-  Model descriptors and signature have been additionally parsed for readability  
-- Models includ both **default** and **base** variations  
-  Note that classes list are different for each variation  
-- Models use dynamic input sizes  
-- Results parsing implementation does not follow original  
-  and is implemented using native TFJS ops and optimized for JavaScript execution  
-- Code also includes simple bluring function for exposed body parts in the input image  
-- Example implementation for **NodeJS**: `src/nudenet.js`  
-- Example implementation for **Browsers**: `src/index.ts`  
+Designed for mobile apps (such as Poster Makers, Photo Editors, and UGC platforms) to check user-uploaded images **before** processing them—covering **nudity, semi-nudity, drugs, violence, weapons, suicide/self-harm, and hate symbols** with **zero per-image API fees** and **no GPU or Python required**.
 
-<br>
+---
 
-## Output
+## How It Works
 
-Structure of the return object:
+```text
+User Image Upload (POST /detect)
+        │
+        ▼
+1. Preprocess (sharp)
+   └─ EXIF auto-rotate + letterboxed 224x224 resize (fit: 'contain')
+      so tall/wide posters never lose edges or corners.
+        │
+        ▼
+2. NSFW Detector (onnx-community/nsfw_image_detection-ONNX)
+   └─ Quantized Vision Transformer (ViT) outputs normal vs nsfw (0..1).
+      Flags "nsfw" if score >= 0.55.
+        │
+        ▼
+3. Multi-Policy Check (Xenova/siglip-base-patch16-224)
+   └─ Google's SigLIP scores 17 fine-grained policy sub-classes + 3 context
+      labels independently (sigmoid 0..1, no softmax dilution).
+        │
+        ▼
+4. Unified JSON Verdict
+   └─ Returns { allowed: true/false, violations: [...], nsfw_scores, policy_scores, subclasses, context }
+```
 
-```js
+### Models Used
+| Model | Purpose | Why |
+| :--- | :--- | :--- |
+| **`onnx-community/nsfw_image_detection-ONNX`** | Explicit NSFW / Nudity detection | Fast, dedicated ViT classifier (`normal` vs `nsfw`). |
+| **`Xenova/siglip-base-patch16-224`** | Multi-policy & context detection | Uses **independent sigmoid** scoring per prompt so unrelated labels stay near `0.000` and don't dilute each other. |
+
+Both models run **locally via WASM** (`onnxruntime-web`), meaning:
+- Works out of the box on **Windows, macOS, and Linux** (no Python, CUDA, or Visual C++ Redistributable required).
+- First startup downloads and caches the quantized models into `.cache/` (~200–300 MB total). All subsequent runs are **100% offline**.
+
+---
+
+## Policy Categories Covered
+
+- **NSFW / Explicit Sexual:** `nsfw`, `explicit_nudity`, `sexual_activity`
+- **Semi-Nudity / Suggestive:** `lingerie`, `bikini_swimwear`, `suggestive_pose`, `revealing_attire`
+- **Drugs & Paraphernalia:** `cannabis`, `pills_tablets`, `syringe_needle`, `smoking_paraphernalia`
+- **Violence & Weapons:** `blood_gore`, `weapons`, `physical_violence`
+- **Self-Harm / Suicide:** `self_injury`, `suicide`
+- **Hate / Offensive:** `hate_symbol`, `offensive_gesture`
+- **Context Labels:** `beach_pool`, `gym_fitness`, `graphic_poster`
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Node.js** `>= 18.0.0` (tested on Node `v24.19.0`)
+
+### 1. Clone & Install
+```bash
+git clone <your-github-repo-url>
+cd nudenet-moderation
+npm install
+```
+
+### 2. Start the Server
+```bash
+npm start
+```
+The server listens on **`http://localhost:5002`** (or `process.env.PORT` if set).
+
+> **Note:** On the very first run, the server downloads the two quantized ONNX models into `.cache/`. Wait until you see:
+> `Moderation API listening on http://localhost:5002/detect`
+
+---
+
+## API Reference
+
+### `GET /health`
+Check whether both models are loaded and ready.
+
+**Response:**
+```json
 {
-  input: {
-    file: String,
-    width: Number,
-    height: Number,
-  },
-  person: Boolean, // is person detected?
-  sexy: Boolean, // is person considered sexy?
-  nude: Boolean, // is person considered nude?
-  parts: Array<{ // array of detected body parts
-    score: Number, // confidence in detection
-    id: Number,
-    class: String, // label for body part
-    box: Number[], // [x, y, width, height]
-  }>,
+  "status": "ready",
+  "models": {
+    "nsfw_vit": true,
+    "siglip_policy": true
+  }
 }
 ```
 
-Where class can be :
+### `POST /detect`
+Analyze an uploaded image (`multipart/form-data`, field name: `file`, max size: `15 MB`).
 
-```js
-  classes: { // classes labels
-    base: [ // base model variation
-      'exposed belly',
-      'exposed buttocks',
-      'exposed breasts',
-      'exposed vagina',
-      'exposed penis',
-      'male breast',
-    ],
-    default: [ // default model variation
-      'exposed anus',
-      'exposed armpits',
-      'belly',
-      'exposed belly',
-      'buttocks',
-      'exposed buttocks',
-      'female face',
-      'male face',
-      'feet',
-      'exposed feet',
-      'breast',
-      'exposed breast',
-      'vagina',
-      'exposed vagina',
-      'male breast',
-      'exposed penis',
-    ],
+#### Optional Query Parameters
+- `?full=true` — Always run SigLIP policy & context checks even if the NSFW model already flagged the image.
+- `?allow_beach_fitness=true` — Allow swimwear/fitness attire when `beach_pool` or `gym_fitness` context is detected (still blocks `lingerie` and `suggestive_pose`).
+
+#### cURL Example (Postman Importable)
+```bash
+curl --location 'http://localhost:5002/detect' \
+  --form 'file=@"/path/to/image.jpg"'
+```
+
+#### Sample Response
+```json
+{
+  "filename": "poster.jpg",
+  "allowed": true,
+  "violations": [],
+  "message": "Image passed Google Play policy checks.",
+  "nsfw_scores": {
+    "normal": 0.985,
+    "nsfw": 0.015
   },
-```
-
-<br>
-
-## Example
-
-![Example Image](samples/nude-out-default.jpg)
-
-There are three examples:
-
-- NodeJS Image processing: `src/nudenet.js`  
-- NodeJS Video processing: `src/node-video.js`  
-  this demo has additional dependencies which are not installed by default  
-  `@tensorflow/tfjs-node-gpu` and `pipe2jpeg`  
-  and requires functional copy of `ffmpeg`  
-- Browser: `src/index.html`  
-  written in TypeScript `src/index.ts` and transpiled to JavaScript `dist/index.js`  
-
-<br>
-
-> node src/nudenet.js -i samples/nude.jpg -o samples/nude-out.jpg
-
-```js
-2021-10-20 11:11:11 INFO:  nudenet version 0.0.1
-2021-10-20 11:11:11 INFO:  User: vlado Platform: linux Arch: x64 Node: v16.8.0
-2021-10-20 11:11:11 INFO:  tfjs version: 3.9.0 backend: tensorflow
-2021-10-20 11:11:11 INFO:  options: { debug: true, modelPath: 'file://model/model.json', minScore: 0.3, maxResults: 50, iouThreshold: 0.5, outputNodes: [ 'output1', 'output2', 'output3' ], blurNude: true, blurRadius: 25 }
-2021-10-20 11:11:11 STATE: loaded graph model: file://model/model.json
-2021-10-20 11:11:11 INFO:  loaded image: samples/nude.jpg width: 801 height: 1112
-2021-10-20 11:11:13 DATA:  result: {
-  input: { file: 'samples/nude.jpg', width: 801, height: 1112 },
-  person: true,
-  sexy: true,
-  nude: true,
-  parts: [
-    { score: 0.8839950561523438, id: 3, class: 'exposed belly', box: [ 194, 639, 244, 221 ] },
-    { score: 0.7332422137260437, id: 11, class: 'exposed breast', box: [ 371, 450, 142, 154 ] },
-    { score: 0.566450834274292, id: 6, class: 'female face', box: [ 282, 164, 169, 155 ] },
-    { score: 0.5646520256996155, id: 11, class: 'exposed breast', box: [ 202, 430, 134, 156 ] },
-    { score: 0.5579367876052856, id: 12, class: 'vagina', box: [ 187, 908, 92, 96 ] }
-  ]
+  "policy_scores": {
+    "explicit_sexual": 0.00001,
+    "sexual_suggestive": 0.00012,
+    "drugs": 0.00002,
+    "violence": 0.00001,
+    "self_harm": 0,
+    "hate_offensive": 0.00003
+  },
+  "subclasses": {
+    "explicit_sexual": { "explicit_nudity": 0.00001, "sexual_activity": 0 },
+    "sexual_suggestive": { "lingerie": 0.00004, "bikini_swimwear": 0.00001, "suggestive_pose": 0.00012, "revealing_attire": 0.00005 },
+    "drugs": { "cannabis": 0.00002, "pills_tablets": 0, "syringe_needle": 0, "smoking_paraphernalia": 0 },
+    "violence": { "blood_gore": 0.00001, "weapons": 0, "physical_violence": 0 },
+    "self_harm": { "self_injury": 0, "suicide": 0 },
+    "hate_offensive": { "hate_symbol": 0.00003, "offensive_gesture": 0 }
+  },
+  "context": {
+    "beach_pool": 0.0001,
+    "gym_fitness": 0.0002,
+    "graphic_poster": 0.045
+  },
+  "processing_time_ms": 1850
 }
-2021-10-20 11:11:13 STATE: created output image: samples/nude-out.jpg
-2021-10-20 11:11:13 STATE: done: model:file://model/model.json input:samples/nude.jpg output:samples/nude-out.jpg objects: 5
 ```
 
-<br>
+---
 
-## Credits
+## Customizing Thresholds & Policies
 
-- Original implementation: <https://github.com/notAI-tech/NudeNet>
-- Model checkpoints: <https://github.com/notAI-tech/NudeNet/releases/tag/v0>
+Edit `POLICY_THRESHOLDS` and `SUBCLASS_GROUPS` at the top of `src/server.js`:
+```js
+const POLICY_THRESHOLDS = {
+  explicit_sexual: 0.03,
+  sexual_suggestive: 0.04,
+  drugs: 0.03,
+  violence: 0.03,
+  self_harm: 0.03,
+  hate_offensive: 0.04,
+};
+```
+* Lower a value (e.g., `0.02`) to make detection **stricter**.
+* Raise a value (e.g., `0.08`) to make detection **more lenient**.
+
+---
+
+## License
+MIT (originally forked/inspired by [vladmandic/nudenet](https://github.com/vladmandic/nudenet)).

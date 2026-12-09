@@ -1,6 +1,9 @@
 # defaults 
 .vscode
 node_modules
+.cache
+test_*.png
+test_*.jpg
 pnpm-lock.yaml
 *.map
 
