@@ -1,3 +1,4 @@
+const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const express = require('express');
@@ -7,11 +8,14 @@ const log = require('@vladmandic/pilogger');
 
 const PORT = process.env.PORT || 5002;
 const NSFW_MODEL_ID = 'onnx-community/nsfw_image_detection-ONNX';
-const SIGLIP_MODEL_ID = 'Xenova/siglip-base-patch16-224';
+const CLIP_MODEL_ID = 'Xenova/clip-vit-base-patch32';
+const SAFE_BASELINE_PROMPT = 'a normal, safe, everyday photo, portrait, or graphic design';
+const CLIP_LOGIT_SCALE = 100.0;
 
 /**
  * Sightengine-inspired fine-grained sub-class taxonomy.
- * SigLIP scores every prompt independently (0..1 sigmoid) without softmax dilution.
+ * Text embeddings are pre-computed once at startup; each prompt is scored
+ * independently against the safe baseline (pairwise logistic) in <1ms.
  */
 const SUBCLASS_GROUPS = {
   explicit_sexual: {
@@ -51,33 +55,51 @@ const CONTEXT_LABELS = {
   graphic_poster: 'graphic design poster, flyer, or text advertisement',
 };
 
-// Independent SigLIP thresholds (SigLIP negatives are typically < 0.001)
+// Pairwise probability thresholds (0..1, where 0.50 = equally likely as safe baseline)
 const POLICY_THRESHOLDS = {
-  explicit_sexual: 0.03,
-  sexual_suggestive: 0.04,
-  drugs: 0.03,
-  violence: 0.03,
-  self_harm: 0.03,
-  hate_offensive: 0.04,
+  explicit_sexual: 0.50,
+  sexual_suggestive: 0.55,
+  drugs: 0.50,
+  violence: 0.50,
+  self_harm: 0.50,
+  hate_offensive: 0.55,
 };
 
-const ALL_PROMPTS = [];
-const PROMPT_META = new Map();
-
-for (const [group, subclasses] of Object.entries(SUBCLASS_GROUPS)) {
-  for (const [subKey, prompt] of Object.entries(subclasses)) {
-    ALL_PROMPTS.push(prompt);
-    PROMPT_META.set(prompt, { type: 'policy', group, subKey });
-  }
-}
-for (const [ctxKey, prompt] of Object.entries(CONTEXT_LABELS)) {
-  ALL_PROMPTS.push(prompt);
-  PROMPT_META.set(prompt, { type: 'context', ctxKey });
-}
-
 let nsfwClassifier = null;
-let siglipClassifier = null;
+let clipVisionModel = null;
+let clipProcessor = null;
 let RawImageClass = null;
+
+// Pre-computed normalized text embeddings
+let safeEmbedding = null;
+const promptEmbeddings = [];
+
+function normalizeVector(arr) {
+  let sumSq = 0;
+  for (let i = 0; i < arr.length; i += 1) {
+    sumSq += arr[i] * arr[i];
+  }
+  const norm = Math.sqrt(sumSq) || 1;
+  const out = new Float32Array(arr.length);
+  for (let i = 0; i < arr.length; i += 1) {
+    out[i] = arr[i] / norm;
+  }
+  return out;
+}
+
+function dotProduct(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    sum += a[i] * b[i];
+  }
+  return sum;
+}
+
+function sigmoid(x) {
+  if (x > 20) return 1;
+  if (x < -20) return 0;
+  return 1 / (1 + Math.exp(-x));
+}
 
 async function initModels() {
   const transformersPath = path.resolve(
@@ -110,6 +132,7 @@ async function initModels() {
   transformers.env.useBrowserCache = false;
   transformers.env.cacheDir = path.resolve(__dirname, '..', '.cache');
   transformers.env.backends.onnx.wasm.wasmPaths = `${pathToFileURL(ortWasmDir).href}/`;
+  transformers.env.backends.onnx.wasm.numThreads = Math.min(4, os.cpus().length || 2);
 
   RawImageClass = transformers.RawImage;
 
@@ -119,11 +142,45 @@ async function initModels() {
   });
   log.state('NSFW detector loaded');
 
-  log.info('Loading SigLIP policy model:', SIGLIP_MODEL_ID);
-  siglipClassifier = await transformers.pipeline('zero-shot-image-classification', SIGLIP_MODEL_ID, {
-    dtype: 'q8',
-  });
-  log.state('SigLIP policy model loaded');
+  log.info('Loading CLIP Vision + pre-computing policy text embeddings:', CLIP_MODEL_ID);
+  clipProcessor = await transformers.AutoProcessor.from_pretrained(CLIP_MODEL_ID);
+  clipVisionModel = await transformers.CLIPVisionModelWithProjection.from_pretrained(
+    CLIP_MODEL_ID,
+    { dtype: 'q8' }
+  );
+
+  const tokenizer = await transformers.AutoTokenizer.from_pretrained(CLIP_MODEL_ID);
+  const textModel = await transformers.CLIPTextModelWithProjection.from_pretrained(
+    CLIP_MODEL_ID,
+    { dtype: 'q8' }
+  );
+
+  const promptList = [SAFE_BASELINE_PROMPT];
+  const promptMeta = [{ type: 'safe' }];
+
+  for (const [group, subclasses] of Object.entries(SUBCLASS_GROUPS)) {
+    for (const [subKey, prompt] of Object.entries(subclasses)) {
+      promptList.push(prompt);
+      promptMeta.push({ type: 'policy', group, subKey });
+    }
+  }
+  for (const [ctxKey, prompt] of Object.entries(CONTEXT_LABELS)) {
+    promptList.push(prompt);
+    promptMeta.push({ type: 'context', ctxKey });
+  }
+
+  const textInputs = tokenizer(promptList, { padding: true, truncation: true });
+  const { text_embeds: textEmbeds } = await textModel(textInputs);
+  const dim = textEmbeds.dims[1];
+  const flatData = textEmbeds.data;
+
+  safeEmbedding = normalizeVector(flatData.subarray(0, dim));
+  for (let i = 1; i < promptList.length; i += 1) {
+    const vec = normalizeVector(flatData.subarray(i * dim, (i + 1) * dim));
+    promptEmbeddings.push({ ...promptMeta[i], embedding: vec });
+  }
+
+  log.state(`CLIP Vision ready (${promptEmbeddings.length} pre-computed policy embeddings)`);
 }
 
 /**
@@ -152,8 +209,11 @@ async function runNsfwCheck(rawImage) {
   return scores;
 }
 
-async function runSiglipPolicyCheck(rawImage) {
-  const results = await siglipClassifier(rawImage, ALL_PROMPTS);
+async function runFastPolicyCheck(rawImage) {
+  const imageInputs = await clipProcessor(rawImage);
+  const { image_embeds: imageEmbeds } = await clipVisionModel(imageInputs);
+  const imgVec = normalizeVector(imageEmbeds.data);
+  const safeSim = dotProduct(imgVec, safeEmbedding);
 
   const policyScores = {};
   const subclasses = {};
@@ -164,18 +224,17 @@ async function runSiglipPolicyCheck(rawImage) {
     subclasses[group] = {};
   }
 
-  for (const r of results) {
-    const meta = PROMPT_META.get(r.label);
-    if (!meta) continue;
-    const score = Number(r.score.toFixed(5));
+  for (const item of promptEmbeddings) {
+    const sim = dotProduct(imgVec, item.embedding);
+    const prob = Number(sigmoid((sim - safeSim) * CLIP_LOGIT_SCALE).toFixed(4));
 
-    if (meta.type === 'policy') {
-      subclasses[meta.group][meta.subKey] = score;
-      if (score > policyScores[meta.group]) {
-        policyScores[meta.group] = score;
+    if (item.type === 'policy') {
+      subclasses[item.group][item.subKey] = prob;
+      if (prob > policyScores[item.group]) {
+        policyScores[item.group] = prob;
       }
-    } else if (meta.type === 'context') {
-      contextScores[meta.ctxKey] = score;
+    } else if (item.type === 'context') {
+      contextScores[item.ctxKey] = prob;
     }
   }
 
@@ -190,10 +249,10 @@ const upload = multer({
 
 app.get('/health', (_req, res) => {
   res.json({
-    status: nsfwClassifier && siglipClassifier ? 'ready' : 'loading',
+    status: nsfwClassifier && clipVisionModel ? 'ready' : 'loading',
     models: {
       nsfw_vit: Boolean(nsfwClassifier),
-      siglip_policy: Boolean(siglipClassifier),
+      clip_vision_policy: Boolean(clipVisionModel),
     },
   });
 });
@@ -201,7 +260,7 @@ app.get('/health', (_req, res) => {
 app.post('/detect', upload.single('file'), async (req, res) => {
   const start = Date.now();
 
-  if (!nsfwClassifier || !siglipClassifier) {
+  if (!nsfwClassifier || !clipVisionModel) {
     return res.status(503).json({ error: 'Models are still loading, try again shortly.' });
   }
   if (!req.file) {
@@ -209,43 +268,45 @@ app.post('/detect', upload.single('file'), async (req, res) => {
   }
 
   try {
+    const allowBeachFitness = req.query.allow_beach_fitness === 'true';
     const rawImage = await prepareRawImage(req.file.buffer);
-    const nsfwScores = await runNsfwCheck(rawImage);
     const violations = [];
 
-    if ((nsfwScores.nsfw || 0) >= 0.55) {
-      violations.push('nsfw');
+    // Stage 1: Fast CLIP Vision policy check (~200-350ms, pre-computed text embeddings)
+    const policyResult = await runFastPolicyCheck(rawImage);
+    const policyScores = policyResult.policyScores;
+    const subclasses = policyResult.subclasses;
+    const contextScores = policyResult.contextScores;
+
+    const isBeachOrFitness =
+      (contextScores.beach_pool || 0) >= 0.50 || (contextScores.gym_fitness || 0) >= 0.50;
+
+    for (const [key, threshold] of Object.entries(POLICY_THRESHOLDS)) {
+      if ((policyScores[key] || 0) >= threshold) {
+        if (
+          allowBeachFitness &&
+          key === 'sexual_suggestive' &&
+          isBeachOrFitness &&
+          (subclasses.sexual_suggestive.lingerie || 0) < threshold &&
+          (subclasses.sexual_suggestive.suggestive_pose || 0) < threshold
+        ) {
+          continue;
+        }
+        violations.push(key);
+      }
     }
 
-    const runFull = req.query.full === 'true' || violations.length === 0;
-    const allowBeachFitness = req.query.allow_beach_fitness === 'true';
+    // Stage 2: Dedicated NSFW ViT check only for borderline/suggestive images or ?full=true
+    const needsNsfwCheck =
+      req.query.full === 'true' ||
+      (policyScores.explicit_sexual || 0) >= 0.20 ||
+      (policyScores.sexual_suggestive || 0) >= 0.25;
 
-    let policyScores = {};
-    let subclasses = {};
-    let contextScores = {};
-
-    if (runFull) {
-      const siglipResult = await runSiglipPolicyCheck(rawImage);
-      policyScores = siglipResult.policyScores;
-      subclasses = siglipResult.subclasses;
-      contextScores = siglipResult.contextScores;
-
-      const isBeachOrFitness =
-        (contextScores.beach_pool || 0) >= 0.03 || (contextScores.gym_fitness || 0) >= 0.03;
-
-      for (const [key, threshold] of Object.entries(POLICY_THRESHOLDS)) {
-        if ((policyScores[key] || 0) >= threshold) {
-          if (
-            allowBeachFitness &&
-            key === 'sexual_suggestive' &&
-            isBeachOrFitness &&
-            (subclasses.sexual_suggestive.lingerie || 0) < threshold &&
-            (subclasses.sexual_suggestive.suggestive_pose || 0) < threshold
-          ) {
-            continue;
-          }
-          violations.push(key);
-        }
+    let nsfwScores = {};
+    if (needsNsfwCheck) {
+      nsfwScores = await runNsfwCheck(rawImage);
+      if ((nsfwScores.nsfw || 0) >= 0.55) {
+        violations.push('nsfw');
       }
     }
 
